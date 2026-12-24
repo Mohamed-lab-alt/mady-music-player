@@ -10,12 +10,16 @@ import java.util.Random;
 
 public class PlayerEngine {
     public static class Track {
-        public String title, artist, category, query;
+        public String title, artist, category, query, videoId, thumb;
+        public long durationSec;
         public Uri uri; public long durationMs;
         public boolean local;
         public String key() { return local && uri != null ? uri.toString() : title + "|" + artist; }
     }
     public interface Listener { void onState(); }
+    public interface CatalogControl { void toggle(); void next(); void prev(); boolean playing(); }
+    public CatalogControl catalogControl;
+    public boolean catalogPlaying;
     private static PlayerEngine instance;
     public static synchronized PlayerEngine get() { if (instance == null) instance = new PlayerEngine(); return instance; }
 
@@ -29,7 +33,7 @@ public class PlayerEngine {
     private final Random random = new Random();
 
     public Track current() { return index >= 0 && index < queue.size() ? queue.get(index) : null; }
-    public boolean isPlaying() { try { return player != null && player.isPlaying(); } catch (Exception e) { return false; } }
+    public boolean isPlaying() { Track t=current(); if (t!=null && !t.local) return catalogPlaying; try { return player != null && player.isPlaying(); } catch (Exception e) { return false; } }
     public int position() { try { return player == null ? 0 : player.getCurrentPosition(); } catch (Exception e) { return 0; } }
     public int duration() { try { return player == null ? 0 : Math.max(0, player.getDuration()); } catch (Exception e) { return 0; } }
     public int sessionId() { return player == null ? 0 : player.getAudioSessionId(); }
@@ -56,11 +60,13 @@ public class PlayerEngine {
         notifyState(ctx);
     }
     public void toggle(Context ctx) {
+        Track t=current(); if (t!=null && !t.local && catalogControl!=null) { catalogControl.toggle(); return; }
         if (player == null) { playCurrent(ctx); return; }
         try { if (player.isPlaying()) player.pause(); else player.start(); } catch (Exception ignored) {}
         notifyState(ctx);
     }
     public void next(Context ctx, boolean auto) {
+        Track ct=current(); if (ct!=null && !ct.local && catalogControl!=null && !auto) { catalogControl.next(); return; }
         if (queue.isEmpty()) return;
         if (shuffle && queue.size() > 1) {
             int n; do { n = random.nextInt(queue.size()); } while (n == index);
@@ -75,6 +81,7 @@ public class PlayerEngine {
         playCurrent(ctx);
     }
     public void prev(Context ctx) {
+        Track ct=current(); if (ct!=null && !ct.local && catalogControl!=null) { catalogControl.prev(); return; }
         if (queue.isEmpty()) return;
         if (position() > 4000) { seek(0); notifyState(ctx); return; }
         index = index <= 0 ? queue.size() - 1 : index - 1;

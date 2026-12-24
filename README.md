@@ -7,11 +7,12 @@ Grab **MadyMusicPlayer.apk** from the [latest release](../../releases/latest) an
 After that, updates arrive **inside the app**: it checks GitHub releases on launch, downloads the new APK and opens the installer for you. Song-catalog updates download in-app too — no new APK needed for new songs.
 
 ## Features
-- **Catalog (268 tracks):** Murder Drones official songs/OST, fan songs, 157 Miku songs, 77 Teto songs — tap to open on YouTube, long-press to favorite
+- **Catalog (365 tracks):** full Murder Drones OST (105), fan songs (26), 157 Miku songs, 77 Teto songs — tap to open on YouTube, long-press to favorite
 - **Your local files:** scans your phone's audio, real player with seek bar, shuffle, repeat (off/all/one), favorites, playback speed, equalizer, sleep timer
 - **Hidden folder (Lark-style):** tracks shorter than 30s (configurable 10/30/60) are hidden everywhere and live in the 🙈 Hidden tab
 - **Customize:** 5 themes (Uzi Purple, Miku Teal, Teto Pink, N Yellow, Solver Violet) + your own background image
 - **Notification pop-out:** heads-up player card with prev / play-pause / next while music plays
+- **Recent tab, sorting, queue view, lyrics search, share, background dim control**
 - **In-app updates:** catalog OTA + app update check against GitHub releases
 
 ## Build

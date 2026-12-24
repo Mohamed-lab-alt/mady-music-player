@@ -4,11 +4,9 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
-import android.content.BroadcastReceiver;
 import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -17,7 +15,6 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.audiofx.AudioEffect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -25,14 +22,17 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
-import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -42,541 +42,968 @@ import android.widget.ListView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements PlayerEngine.CatalogControl {
     private static final String REPO = "Mohamed-lab-alt/mady-music-player";
-    private static final String[] CATS = {"All", "Murder Drones", "Fan Songs", "Miku", "Teto", "Local", "Favorites", "Hidden"};
-    private static final int[] ACCENTS = {0xFFB537F2, 0xFF39C5BB, 0xFFFF6B9D, 0xFFFFD23F, 0xFF7C3AED};
+    private static final String[] TABS = {"All", "Murder Drones", "Fan Songs", "Miku", "Teto", "Local", "Hidden", "Favorites", "Recent"};
+    private static final int[] ACCENTS = {0xFF9D4EDD, 0xFF39C5BB, 0xFFFF6B9D, 0xFFFFC300, 0xFF7B2CBF};
     private static final String[] THEME_NAMES = {"Uzi Purple", "Miku Teal", "Teto Pink", "N Yellow", "Solver Violet"};
 
-    private SharedPreferences prefs;
     private final List<PlayerEngine.Track> catalog = new ArrayList<>();
     private final List<PlayerEngine.Track> localTracks = new ArrayList<>();
     private final List<PlayerEngine.Track> shown = new ArrayList<>();
-    private String category = "All";
-    private String search = "";
+    private final ExecutorService io = Executors.newFixedThreadPool(6);
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final LruCache<String, Bitmap> thumbCache = new LruCache<>(8 * 1024 * 1024) {
+        @Override protected int sizeOf(String k, Bitmap v) { return v.getByteCount(); }
+    };
+
+    private SharedPreferences prefs;
+    private Set<String> favorites = new HashSet<>();
+    private Set<String> savedOffline = new HashSet<>();
+    private List<String> recentKeys = new ArrayList<>();
+    private String tab = "All", search = "";
+    private int accentIdx = 0, hiddenThresholdSec = 30;
+    private float[] speeds = {0.75f, 1f, 1.25f, 1.5f, 2f};
+    private int speedIdx = 1;
+
+    private LinearLayout root, tabRow, miniPlayer;
     private ListView list;
-    private ArrayAdapter<PlayerEngine.Track> adapter;
-    private TextView nowTitle, nowArtist, timeLabel, countLabel;
-    private Button playBtn, shuffleBtn, repeatBtn, favBtn;
+    private TrackAdapter adapter;
+    private TextView headerSub, miniTitle, miniArtist, miniPlay;
+    private ImageView miniThumb, bgImage;
+
+    private FrameLayout playerOverlay;
+    private WebView web;
+    private ImageView bigArt;
+    private TextView pTitle, pArtist, pCur, pTotal, pPlay, pShuffle, pRepeat, pSpeed, pFav;
     private SeekBar seek;
-    private LinearLayout root;
-    private ImageView bgImage;
-    private boolean seeking = false;
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private long updateDownloadId = -1;
-    private Runnable sleepRunnable;
+    private boolean seeking = false, ytReady = false, ytPlaying = false;
+    private double ytPos = 0, ytDur = 0;
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() { tick(); ui.postDelayed(this, 500); }
+    };
 
-    private int accent() { return ACCENTS[prefs.getInt("theme", 0) % ACCENTS.length]; }
-    private int thresholdSec() { return prefs.getInt("threshold", 30); }
-    private Set<String> favorites() { return new HashSet<>(prefs.getStringSet("favorites", new HashSet<>())); }
+    private int accent() { return ACCENTS[accentIdx]; }
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
-    @Override protected void onCreate(Bundle saved) {
-        super.onCreate(saved);
-        prefs = getSharedPreferences("player", MODE_PRIVATE);
-        buildUi();
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        prefs = getSharedPreferences("mady", MODE_PRIVATE);
+        accentIdx = prefs.getInt("theme", 0);
+        hiddenThresholdSec = prefs.getInt("hiddenSec", 30);
+        favorites = new HashSet<>(prefs.getStringSet("favs", new HashSet<>()));
+        savedOffline = new HashSet<>(prefs.getStringSet("saved", new HashSet<>()));
+        String rec = prefs.getString("recent", "");
+        if (!rec.isEmpty()) Collections.addAll(recentKeys, rec.split("\n"));
         loadCatalog();
-        requestPermissionsIfNeeded();
+        buildUi();
+        requestPerms();
         scanLocal();
         refreshList();
-        PlayerEngine.get().listener = () -> runOnUiThread(this::refreshPlayerBar);
-        tick();
-        checkForUpdates(false);
+        PlayerEngine.get().catalogControl = this;
+        PlayerEngine.get().listener = () -> ui.post(this::syncPlayerUi);
+        ui.postDelayed(ticker, 500);
+        checkUpdates(false);
     }
 
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-    private GradientDrawable rounded(int color, int radius) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color); g.setCornerRadius(dp(radius)); return g;
-    }
-    private TextView text(String s, int size, int color, boolean bold) {
-        TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(color);
-        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD); return t;
-    }
-    private Button chip(String label) {
-        Button b = new Button(this); b.setText(label); b.setTextSize(13); b.setAllCaps(false);
-        b.setTextColor(Color.WHITE); b.setPadding(dp(14), dp(6), dp(14), dp(6));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMargins(dp(4), dp(4), dp(4), dp(4)); b.setLayoutParams(lp);
-        return b;
+    @Override protected void onDestroy() { ui.removeCallbacks(ticker); super.onDestroy(); }
+    @Override public void onBackPressed() {
+        if (playerOverlay.getVisibility() == View.VISIBLE) { playerOverlay.setVisibility(View.GONE); syncMini(); }
+        else super.onBackPressed();
     }
 
-    private void buildUi() {
-        FrameLayout frame = new FrameLayout(this);
-        bgImage = new ImageView(this); bgImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        bgImage.setAlpha(0.35f);
-        frame.addView(bgImage, new FrameLayout.LayoutParams(-1, -1));
-        root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(14), dp(16), dp(10));
-        frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
-        applyBackground();
-
-        LinearLayout header = new LinearLayout(this); header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout titles = new LinearLayout(this); titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(text("MADY MUSIC PLAYER", 24, Color.WHITE, true));
-        titles.addView(text("Murder Drones • Fan Songs • Miku • Teto • Your files", 12, 0xFFC4B5FD, false));
-        header.addView(titles, new LinearLayout.LayoutParams(0, -2, 1));
-        Button settings = chip("⚙ Customize");
-        settings.setBackground(rounded(0xFF2A1450, 18));
-        settings.setOnClickListener(v -> showSettings());
-        header.addView(settings);
-        root.addView(header);
-
-        EditText searchBox = new EditText(this);
-        searchBox.setHint("Search songs, artists, your files…");
-        searchBox.setHintTextColor(0xFF9F8FC7); searchBox.setTextColor(Color.WHITE);
-        searchBox.setBackground(rounded(0xCC1B0B33, 18)); searchBox.setPadding(dp(16), dp(10), dp(16), dp(10));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
-        slp.setMargins(0, dp(12), 0, dp(6)); searchBox.setLayoutParams(slp);
-        searchBox.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) { search = s.toString().toLowerCase(Locale.ROOT); refreshList(); }
-            public void afterTextChanged(Editable s) {}
-        });
-        root.addView(searchBox);
-
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout chips = new LinearLayout(this);
-        for (String c : CATS) {
-            Button b = chip(c.equals("Hidden") ? "🙈 Hidden" : c);
-            b.setTag(c);
-            b.setOnClickListener(v -> { category = c; styleChips(chips); refreshList(); });
-            chips.addView(b);
-        }
-        styleChips(chips);
-        scroll.addView(chips);
-        root.addView(scroll);
-
-        countLabel = text("", 12, 0xFF9F8FC7, false);
-        root.addView(countLabel);
-
-        list = new ListView(this); list.setDivider(null); list.setDividerHeight(dp(6));
-        adapter = new ArrayAdapter<PlayerEngine.Track>(this, 0, shown) {
-            @Override public View getView(int pos, View convert, ViewGroup parent) {
-                PlayerEngine.Track t = getItem(pos);
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(12), dp(10), dp(12), dp(10));
-                boolean current = PlayerEngine.get().current() != null
-                    && PlayerEngine.get().current().key().equals(t.key());
-                row.setBackground(rounded(current ? accent() : 0xCC1B0B33, 16));
-                TextView icon = text(t.local ? "🎵" : iconFor(t.category), 20, Color.WHITE, false);
-                icon.setGravity(Gravity.CENTER);
-                row.addView(icon, new LinearLayout.LayoutParams(dp(42), dp(42)));
-                LinearLayout col = new LinearLayout(MainActivity.this);
-                col.setOrientation(LinearLayout.VERTICAL);
-                TextView title = text(t.title, 15, Color.WHITE, true); title.setMaxLines(1);
-                String sub = t.artist + "  •  " + t.category
-                    + (t.local ? "  •  " + fmt((int) t.durationMs) : "  •  YouTube")
-                    + (favorites().contains(t.key()) ? "  ❤" : "");
-                TextView subView = text(sub, 12, current ? Color.WHITE : 0xFFC4B5FD, false);
-                subView.setMaxLines(1);
-                col.addView(title); col.addView(subView);
-                row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
-                row.addView(text(t.local ? "▶" : "↗", 18, Color.WHITE, true));
-                return row;
-            }
-        };
-        list.setAdapter(adapter);
-        list.setOnItemClickListener((p, v, pos, id) -> onTrackTap(shown.get(pos)));
-        list.setOnItemLongClickListener((p, v, pos, id) -> { toggleFavorite(shown.get(pos)); return true; });
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        root.addView(buildPlayerBar());
-        setContentView(frame);
-        loadCustomBackground();
+    private void requestPerms() {
+        List<String> need = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.READ_MEDIA_AUDIO);
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.POST_NOTIFICATIONS);
+        } else if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), 7);
     }
-
-    private String iconFor(String cat) {
-        switch (cat) {
-            case "Miku": return "🎤"; case "Teto": return "🥖";
-            case "Murder Drones": return "🪽"; case "Fan Songs": return "⭐";
-            default: return "♪";
-        }
-    }
-    private void styleChips(LinearLayout chips) {
-        for (int i = 0; i < chips.getChildCount(); i++) {
-            Button b = (Button) chips.getChildAt(i);
-            boolean active = category.equals(b.getTag());
-            b.setBackground(rounded(active ? accent() : 0xFF2A1450, 18));
-        }
-    }
-    private void applyBackground() {
-        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            new int[]{0xD90B0614, 0xCC1B0B33, 0xD90B0614});
-        root.setBackground(g);
-    }
-    private void loadCustomBackground() {
-        String path = prefs.getString("bg_path", null);
-        if (path == null) return;
-        try {
-            Bitmap bmp = BitmapFactory.decodeFile(path);
-            if (bmp != null) bgImage.setImageBitmap(bmp);
-        } catch (Exception ignored) {}
-    }
-
-    private LinearLayout buildPlayerBar() {
-        LinearLayout bar = new LinearLayout(this); bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setPadding(dp(14), dp(10), dp(14), dp(10));
-        bar.setBackground(rounded(0xE61B0B33, 20));
-        nowTitle = text("Nothing playing", 15, Color.WHITE, true); nowTitle.setMaxLines(1);
-        nowArtist = text("Pick a local file, or open a catalog song on YouTube", 12, 0xFFC4B5FD, false);
-        bar.addView(nowTitle); bar.addView(nowArtist);
-        seek = new SeekBar(this);
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                if (fromUser) timeLabel.setText(fmt(p) + " / " + fmt(s.getMax()));
-            }
-            public void onStartTrackingTouch(SeekBar s) { seeking = true; }
-            public void onStopTrackingTouch(SeekBar s) { seeking = false; PlayerEngine.get().seek(s.getProgress()); }
-        });
-        bar.addView(seek);
-        timeLabel = text("0:00 / 0:00", 11, 0xFF9F8FC7, false);
-        bar.addView(timeLabel);
-        LinearLayout controls = new LinearLayout(this); controls.setGravity(Gravity.CENTER);
-        shuffleBtn = chip("🔀"); shuffleBtn.setOnClickListener(v -> {
-            PlayerEngine e = PlayerEngine.get(); e.shuffle = !e.shuffle; refreshPlayerBar(); });
-        Button prev = chip("⏮"); prev.setOnClickListener(v -> PlayerEngine.get().prev(this));
-        playBtn = chip("▶"); playBtn.setTextSize(20);
-        playBtn.setOnClickListener(v -> PlayerEngine.get().toggle(this));
-        Button next = chip("⏭"); next.setOnClickListener(v -> PlayerEngine.get().next(this, false));
-        repeatBtn = chip("🔁"); repeatBtn.setOnClickListener(v -> {
-            PlayerEngine e = PlayerEngine.get(); e.repeat = (e.repeat + 1) % 3; refreshPlayerBar(); });
-        favBtn = chip("♡"); favBtn.setOnClickListener(v -> {
-            PlayerEngine.Track t = PlayerEngine.get().current(); if (t != null) toggleFavorite(t); });
-        for (Button b : new Button[]{shuffleBtn, prev, playBtn, next, repeatBtn, favBtn}) controls.addView(b);
-        bar.addView(controls);
-        return bar;
-    }
-
-    private String fmt(int ms) {
-        int s = Math.max(0, ms / 1000);
-        return String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60);
-    }
-    private void tick() {
-        handler.postDelayed(() -> {
-            PlayerEngine e = PlayerEngine.get();
-            if (!seeking && e.current() != null) {
-                seek.setMax(Math.max(1, e.duration()));
-                seek.setProgress(e.position());
-                timeLabel.setText(fmt(e.position()) + " / " + fmt(e.duration()));
-            }
-            tick();
-        }, 500);
-    }
-    private void refreshPlayerBar() {
-        PlayerEngine e = PlayerEngine.get();
-        PlayerEngine.Track t = e.current();
-        nowTitle.setText(t == null ? "Nothing playing" : t.title);
-        nowArtist.setText(t == null ? "Pick a local file, or open a catalog song on YouTube" : t.artist);
-        playBtn.setText(e.isPlaying() ? "⏸" : "▶");
-        playBtn.setBackground(rounded(accent(), 22));
-        shuffleBtn.setBackground(rounded(e.shuffle ? accent() : 0xFF2A1450, 18));
-        repeatBtn.setText(e.repeat == 2 ? "🔂" : "🔁");
-        repeatBtn.setBackground(rounded(e.repeat > 0 ? accent() : 0xFF2A1450, 18));
-        favBtn.setText(t != null && favorites().contains(t.key()) ? "❤" : "♡");
-        favBtn.setBackground(rounded(0xFF2A1450, 18));
-        shuffleBtn.setBackground(rounded(e.shuffle ? accent() : 0xFF2A1450, 18));
-        adapter.notifyDataSetChanged();
-    }
-
-    private void onTrackTap(PlayerEngine.Track t) {
-        if (t.local) {
-            List<PlayerEngine.Track> locals = new ArrayList<>();
-            for (PlayerEngine.Track x : shown) if (x.local) locals.add(x);
-            PlayerEngine.get().playQueue(this, locals, Math.max(0, locals.indexOf(t)));
-            refreshPlayerBar();
-        } else {
-            try {
-                String url = "https://www.youtube.com/results?search_query=" + URLEncoder.encode(t.query, "UTF-8");
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-            } catch (Exception e) { toast("Could not open YouTube"); }
-        }
-    }
-    private void toggleFavorite(PlayerEngine.Track t) {
-        Set<String> favs = favorites();
-        if (favs.contains(t.key())) { favs.remove(t.key()); toast("Removed from favorites"); }
-        else { favs.add(t.key()); toast("Added to favorites ❤"); }
-        prefs.edit().putStringSet("favorites", favs).apply();
-        refreshList(); refreshPlayerBar();
-    }
-    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
-
-    private void refreshList() {
-        shown.clear();
-        Set<String> favs = favorites();
-        List<PlayerEngine.Track> all = new ArrayList<>();
-        all.addAll(catalog); all.addAll(localTracks);
-        for (PlayerEngine.Track t : all) {
-            boolean hidden = t.local && t.durationMs > 0 && t.durationMs < thresholdSec() * 1000L;
-            boolean inCat;
-            switch (category) {
-                case "All": inCat = !hidden; break;
-                case "Local": inCat = t.local && !hidden; break;
-                case "Hidden": inCat = hidden; break;
-                case "Favorites": inCat = favs.contains(t.key()) && !hidden; break;
-                default: inCat = !t.local && t.category.equals(category); break;
-            }
-            if (!inCat) continue;
-            if (!search.isEmpty()
-                && !(t.title + " " + t.artist + " " + t.category).toLowerCase(Locale.ROOT).contains(search)) continue;
-            shown.add(t);
-        }
-        countLabel.setText(shown.size() + " tracks"
-            + (category.equals("Hidden") ? "  •  shorter than " + thresholdSec() + "s live here, hidden everywhere else" : "")
-            + "  •  long-press = favorite");
-        adapter.notifyDataSetChanged();
-    }
+    @Override public void onRequestPermissionsResult(int rc, String[] p, int[] r) { scanLocal(); refreshList(); }
 
     private void loadCatalog() {
         catalog.clear();
-        String json = null;
         try {
-            File cached = new File(getFilesDir(), "catalog.json");
-            if (cached.exists()) json = readAll(new FileInputStream(cached));
-            else json = readAll(getAssets().open("catalog.json"));
-        } catch (Exception ignored) {}
-        if (json == null) return;
-        try {
+            String json;
+            File f = new File(getFilesDir(), "catalog.json");
+            if (f.exists()) json = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            else json = new String(readAll(getAssets().open("catalog.json")), StandardCharsets.UTF_8);
             JSONArray arr = new JSONArray(json);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
                 PlayerEngine.Track t = new PlayerEngine.Track();
                 t.title = o.optString("title"); t.artist = o.optString("artist");
-                t.category = o.optString("category"); t.query = o.optString("query", t.title);
+                t.category = o.optString("category"); t.query = o.optString("query");
+                t.videoId = o.optString("videoId"); t.thumb = o.optString("thumb");
+                if (t.thumb.isEmpty() && !t.videoId.isEmpty()) t.thumb = "https://i.ytimg.com/vi/" + t.videoId + "/hqdefault.jpg";
+                t.durationSec = o.optLong("duration", 0); t.durationMs = t.durationSec * 1000;
                 t.local = false;
                 catalog.add(t);
             }
         } catch (Exception ignored) {}
     }
-    private String readAll(InputStream in) throws Exception {
-        BufferedReader r = new BufferedReader(new InputStreamReader(in, "UTF-8"));
-        StringBuilder sb = new StringBuilder(); String line;
-        while ((line = r.readLine()) != null) sb.append(line);
-        r.close(); return sb.toString();
-    }
-
-    private void requestPermissionsIfNeeded() {
-        List<String> need = new ArrayList<>();
-        if (Build.VERSION.SDK_INT >= 33) {
-            if (checkSelfPermission(Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.READ_MEDIA_AUDIO);
-            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-                need.add(Manifest.permission.POST_NOTIFICATIONS);
-        } else if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            need.add(Manifest.permission.READ_EXTERNAL_STORAGE);
-        }
-        if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), 7);
-    }
-    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-        super.onRequestPermissionsResult(code, perms, results);
-        scanLocal(); refreshList();
+    private byte[] readAll(InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192]; int n;
+        while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+        return o.toByteArray();
     }
 
     private void scanLocal() {
         localTracks.clear();
-        Uri uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-        String[] cols = {MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE,
-            MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.DURATION};
-        try (Cursor c = getContentResolver().query(uri, cols,
-                MediaStore.Audio.Media.IS_MUSIC + "!=0 OR " + MediaStore.Audio.Media.DURATION + ">0",
-                null, MediaStore.Audio.Media.TITLE + " ASC")) {
-            if (c == null) return;
-            while (c.moveToNext()) {
-                PlayerEngine.Track t = new PlayerEngine.Track();
-                long id = c.getLong(0);
-                t.title = c.getString(1) == null ? "Unknown" : c.getString(1);
-                t.artist = c.getString(2) == null ? "Your file" : c.getString(2);
-                t.durationMs = c.getLong(3);
-                t.category = "Local"; t.local = true;
-                t.uri = ContentUris.withAppendedId(uri, id);
-                localTracks.add(t);
+        try {
+            Uri col = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+            String[] proj = {MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.ALBUM_ID};
+            Cursor c = getContentResolver().query(col, proj, MediaStore.Audio.Media.IS_MUSIC + "!=0", null,
+                    MediaStore.Audio.Media.TITLE + " ASC");
+            if (c != null) {
+                while (c.moveToNext()) {
+                    PlayerEngine.Track t = new PlayerEngine.Track();
+                    long id = c.getLong(0);
+                    t.title = c.getString(1); t.artist = c.getString(2);
+                    if (t.artist == null || t.artist.equals("<unknown>")) t.artist = "Local file";
+                    t.durationMs = c.getLong(3); t.durationSec = t.durationMs / 1000;
+                    t.category = "Local"; t.local = true;
+                    t.uri = ContentUris.withAppendedId(col, id);
+                    t.thumb = "album:" + c.getLong(4);
+                    localTracks.add(t);
+                }
+                c.close();
             }
         } catch (Exception ignored) {}
     }
 
-    private void showSettings() {
-        String[] items = {
-            "🎨 Theme: " + THEME_NAMES[prefs.getInt("theme", 0) % THEME_NAMES.length],
-            "🖼 Set background image",
-            "🙈 Hidden threshold: under " + thresholdSec() + " seconds",
-            "⏩ Playback speed: " + PlayerEngine.get().speed + "x",
-            "🎚 Equalizer",
-            "🌙 Sleep timer",
-            "🔄 Update song catalog (no APK needed)",
-            "⬆ Check app update (in-app)",
-            "ℹ About / version " + versionName()
-        };
-        new AlertDialog.Builder(this).setTitle("Customize").setItems(items, (d, which) -> {
-            switch (which) {
-                case 0:
-                    new AlertDialog.Builder(this).setTitle("Theme").setItems(THEME_NAMES, (dd, w) -> {
-                        prefs.edit().putInt("theme", w).apply(); recreate();
-                    }).show(); break;
-                case 1:
-                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    pick.setType("image/*"); pick.addCategory(Intent.CATEGORY_OPENABLE);
-                    startActivityForResult(pick, 21); break;
-                case 2:
-                    String[] opts = {"Under 10 seconds", "Under 30 seconds", "Under 60 seconds"};
-                    new AlertDialog.Builder(this).setTitle("Hide short tracks").setItems(opts, (dd, w) -> {
-                        prefs.edit().putInt("threshold", new int[]{10, 30, 60}[w]).apply();
-                        refreshList(); toast("Hidden folder updated");
-                    }).show(); break;
-                case 3:
-                    String[] speeds = {"0.75x", "1x", "1.25x", "1.5x", "2x"};
-                    new AlertDialog.Builder(this).setTitle("Speed").setItems(speeds, (dd, w) -> {
-                        PlayerEngine.get().setSpeed(new float[]{0.75f, 1f, 1.25f, 1.5f, 2f}[w]);
-                    }).show(); break;
-                case 4:
-                    try {
-                        Intent eq = new Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL);
-                        eq.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, PlayerEngine.get().sessionId());
-                        eq.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, getPackageName());
-                        startActivityForResult(eq, 22);
-                    } catch (Exception e) { toast("No equalizer on this phone"); } break;
-                case 5:
-                    String[] mins = {"Off", "5 minutes", "15 minutes", "30 minutes", "60 minutes"};
-                    new AlertDialog.Builder(this).setTitle("Sleep timer").setItems(mins, (dd, w) -> {
-                        int m = new int[]{0, 5, 15, 30, 60}[w];
-                        if (sleepRunnable != null) handler.removeCallbacks(sleepRunnable);
-                        if (m > 0) {
-                            sleepRunnable = () -> PlayerEngine.get().pause(this);
-                            handler.postDelayed(sleepRunnable, m * 60000L);
-                            toast("Music stops in " + m + " minutes 🌙");
-                        }
-                    }).show(); break;
-                case 6: updateCatalog(); break;
-                case 7: checkForUpdates(true); break;
-                case 8:
-                    new AlertDialog.Builder(this).setTitle("Mady Music Player")
-                        .setMessage("Version " + versionName() + "\n\nMurder Drones + fan songs + Miku (157) + Teto (77) catalog opening on YouTube, your own local files with a real player, hidden short-track folder, themes, custom background, notification pop-out controls, sleep timer, equalizer, speed, shuffle/repeat/favorites.\n\nCatalog updates download inside the app. App updates check GitHub releases and install from inside the app — no hunting for APK files.")
-                        .setPositiveButton("OK", null).show(); break;
-            }
-        }).show();
+    private boolean isHidden(PlayerEngine.Track t) {
+        return t.local && t.durationSec > 0 && t.durationSec < hiddenThresholdSec;
     }
 
-    @Override protected void onActivityResult(int request, int result, Intent data) {
-        super.onActivityResult(request, result, data);
-        if (request == 21 && result == RESULT_OK && data != null && data.getData() != null) {
-            try {
-                InputStream in = getContentResolver().openInputStream(data.getData());
-                File out = new File(getFilesDir(), "background.jpg");
-                FileOutputStream fos = new FileOutputStream(out);
-                byte[] buf = new byte[8192]; int n;
-                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
-                fos.close(); in.close();
-                prefs.edit().putString("bg_path", out.getAbsolutePath()).apply();
-                loadCustomBackground(); toast("Background set 🖼");
-            } catch (Exception e) { toast("Could not set background"); }
+    private void refreshList() {
+        shown.clear();
+        List<PlayerEngine.Track> src = new ArrayList<>();
+        switch (tab) {
+            case "All": src.addAll(catalog); for (PlayerEngine.Track t : localTracks) if (!isHidden(t)) src.add(t); break;
+            case "Local": for (PlayerEngine.Track t : localTracks) if (!isHidden(t)) src.add(t); break;
+            case "Hidden": for (PlayerEngine.Track t : localTracks) if (isHidden(t)) src.add(t); break;
+            case "Favorites":
+                for (PlayerEngine.Track t : catalog) if (favorites.contains(t.key())) src.add(t);
+                for (PlayerEngine.Track t : localTracks) if (favorites.contains(t.key())) src.add(t);
+                break;
+            case "Recent":
+                for (String k : recentKeys) {
+                    for (PlayerEngine.Track t : catalog) if (t.key().equals(k)) src.add(t);
+                    for (PlayerEngine.Track t : localTracks) if (t.key().equals(k)) src.add(t);
+                }
+                break;
+            default:
+                for (PlayerEngine.Track t : catalog) if (tab.equals(t.category)) src.add(t);
+        }
+        String q = search.toLowerCase(Locale.ROOT).trim();
+        for (PlayerEngine.Track t : src) {
+            if (q.isEmpty() || t.title.toLowerCase(Locale.ROOT).contains(q) || t.artist.toLowerCase(Locale.ROOT).contains(q))
+                shown.add(t);
+        }
+        if (adapter != null) adapter.notifyDataSetChanged();
+        if (headerSub != null) headerSub.setText(shown.size() + " tracks • Murder Drones • Miku • Teto");
+        buildTabs();
+    }
+
+    // ---------- UI helpers ----------
+    private GradientDrawable rounded(int color, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color); g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+    private TextView tv(String s, int sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s); t.setTextSize(sp); t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+    private LinearLayout.LayoutParams lp(int w, int h) { return new LinearLayout.LayoutParams(w, h); }
+    private String fmt(long sec) {
+        if (sec < 0) sec = 0;
+        long m = sec / 60, s = sec % 60;
+        if (m >= 60) return String.format(Locale.US, "%d:%02d:%02d", m / 60, m % 60, s);
+        return String.format(Locale.US, "%d:%02d", m, s);
+    }
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+    private void buildUi() {
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(0xFF0D0A14);
+        bgImage = new ImageView(this);
+        bgImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bgImage.setAlpha(0.25f);
+        frame.addView(bgImage, new FrameLayout.LayoutParams(-1, -1));
+        loadCustomBg();
+
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+
+        // Header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(18), dp(20), dp(18), dp(10));
+        GradientDrawable hg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{accent(), 0xFF1A1025});
+        header.setBackground(hg);
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = tv("🎵 Mady Music", 26, Color.WHITE, true);
+        titleRow.addView(title, lp(0, -2));
+        ((LinearLayout.LayoutParams) title.getLayoutParams()).weight = 1;
+        TextView themeBtn = tv("🎨", 22, Color.WHITE, false);
+        themeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        themeBtn.setOnClickListener(v -> cycleTheme());
+        titleRow.addView(themeBtn);
+        TextView menuBtn = tv("⋮", 26, Color.WHITE, true);
+        menuBtn.setPadding(dp(10), dp(4), dp(6), dp(4));
+        menuBtn.setOnClickListener(v -> showMenu());
+        titleRow.addView(menuBtn);
+        header.addView(titleRow);
+        headerSub = tv("", 13, 0xFFE8DFF5, false);
+        header.addView(headerSub);
+
+        EditText searchBox = new EditText(this);
+        searchBox.setHint("Search songs, artists…");
+        searchBox.setHintTextColor(0xFF9A8FB0);
+        searchBox.setTextColor(Color.WHITE);
+        searchBox.setSingleLine(true);
+        searchBox.setBackground(rounded(0xFF241A33, 24));
+        searchBox.setPadding(dp(18), dp(10), dp(18), dp(10));
+        LinearLayout.LayoutParams slp = lp(-1, -2); slp.topMargin = dp(12);
+        header.addView(searchBox, slp);
+        searchBox.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) { search = s.toString(); refreshList(); }
+            public void afterTextChanged(Editable s) {}
+        });
+        root.addView(header);
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        tabRow = new LinearLayout(this);
+        tabRow.setPadding(dp(12), dp(10), dp(12), dp(6));
+        hsv.addView(tabRow);
+        root.addView(hsv);
+
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setCacheColorHint(Color.TRANSPARENT);
+        adapter = new TrackAdapter();
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((p, v, pos, id) -> playFromShown(pos));
+        root.addView(list, lp(-1, 0));
+        ((LinearLayout.LayoutParams) list.getLayoutParams()).weight = 1;
+
+        buildMiniPlayer();
+        root.addView(miniPlayer);
+
+        buildPlayerOverlay();
+        frame.addView(playerOverlay, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(frame);
+    }
+
+    private void buildTabs() {
+        if (tabRow == null) return;
+        tabRow.removeAllViews();
+        for (String t : TABS) {
+            boolean sel = t.equals(tab);
+            TextView chip = tv(t, 14, sel ? Color.WHITE : 0xFFCFC4E3, sel);
+            chip.setBackground(rounded(sel ? accent() : 0xFF241A33, 20));
+            chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+            LinearLayout.LayoutParams p = lp(-2, -2); p.rightMargin = dp(8);
+            chip.setLayoutParams(p);
+            chip.setOnClickListener(v -> { tab = t; refreshList(); });
+            tabRow.addView(chip);
         }
     }
 
+    private void buildMiniPlayer() {
+        miniPlayer = new LinearLayout(this);
+        miniPlayer.setGravity(Gravity.CENTER_VERTICAL);
+        miniPlayer.setBackground(rounded(0xFF1E1530, 0));
+        miniPlayer.setPadding(dp(12), dp(8), dp(12), dp(8));
+        miniPlayer.setVisibility(View.GONE);
+        miniThumb = new ImageView(this);
+        miniThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        miniPlayer.addView(miniThumb, lp(dp(52), dp(52)));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(12), 0, dp(8), 0);
+        miniTitle = tv("", 15, Color.WHITE, true); miniTitle.setSingleLine(true);
+        miniArtist = tv("", 12, 0xFFB9A8D6, false); miniArtist.setSingleLine(true);
+        texts.addView(miniTitle); texts.addView(miniArtist);
+        miniPlayer.addView(texts, lp(0, -2));
+        ((LinearLayout.LayoutParams) texts.getLayoutParams()).weight = 1;
+        TextView prev = tv("⏮", 22, Color.WHITE, false);
+        prev.setPadding(dp(8), dp(6), dp(8), dp(6));
+        prev.setOnClickListener(v -> prevTrack());
+        miniPlayer.addView(prev);
+        miniPlay = tv("▶", 26, Color.WHITE, true);
+        miniPlay.setBackground(rounded(accent(), 28));
+        miniPlay.setPadding(dp(16), dp(8), dp(16), dp(8));
+        miniPlay.setOnClickListener(v -> togglePlay());
+        miniPlayer.addView(miniPlay);
+        TextView next = tv("⏭", 22, Color.WHITE, false);
+        next.setPadding(dp(8), dp(6), dp(8), dp(6));
+        next.setOnClickListener(v -> nextTrack(false));
+        miniPlayer.addView(next);
+        miniPlayer.setOnClickListener(v -> openPlayer());
+    }
+
+    private void cycleTheme() {
+        accentIdx = (accentIdx + 1) % ACCENTS.length;
+        prefs.edit().putInt("theme", accentIdx).apply();
+        toast(THEME_NAMES[accentIdx]);
+        buildUi(); refreshList(); syncPlayerUi();
+        if (PlayerEngine.get().current() != null) miniPlayer.setVisibility(View.VISIBLE);
+    }
+
+    private void loadCustomBg() {
+        String uri = prefs.getString("bgUri", "");
+        if (uri.isEmpty()) return;
+        io.execute(() -> {
+            try {
+                InputStream in = getContentResolver().openInputStream(Uri.parse(uri));
+                Bitmap bm = BitmapFactory.decodeStream(in);
+                if (bm != null) ui.post(() -> bgImage.setImageBitmap(bm));
+            } catch (Exception ignored) {}
+        });
+    }
+
+    // ---------- thumbnails (disk-cached for offline browsing) ----------
+    private File thumbFile(String key) {
+        File dir = new File(getFilesDir(), "thumbs"); dir.mkdirs();
+        return new File(dir, Integer.toHexString(key.hashCode()) + ".jpg");
+    }
+    private void loadThumb(PlayerEngine.Track t, ImageView iv, boolean big) {
+        String url = t.thumb == null ? "" : t.thumb;
+        if (big && !t.local && t.videoId != null && !t.videoId.isEmpty())
+            url = "https://i.ytimg.com/vi/" + t.videoId + "/hqdefault.jpg";
+        iv.setTag(url);
+        iv.setBackground(rounded(0xFF2A1E42, 10));
+        iv.setImageBitmap(null);
+        if (url.isEmpty()) return;
+        Bitmap cached = thumbCache.get(url);
+        if (cached != null) { iv.setImageBitmap(cached); return; }
+        final String u = url;
+        io.execute(() -> {
+            Bitmap bm = null;
+            try {
+                if (u.startsWith("album:")) {
+                    long album = Long.parseLong(u.substring(6));
+                    Uri art = Uri.parse("content://media/external/audio/albumart/" + album);
+                    InputStream in = getContentResolver().openInputStream(art);
+                    bm = BitmapFactory.decodeStream(in);
+                } else {
+                    File f = thumbFile(u);
+                    if (f.exists()) bm = BitmapFactory.decodeFile(f.getPath());
+                    if (bm == null) {
+                        HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                        c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                        byte[] data = readAll(c.getInputStream());
+                        try (FileOutputStream o = new FileOutputStream(f)) { o.write(data); }
+                        bm = BitmapFactory.decodeByteArray(data, 0, data.length);
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (bm != null) {
+                thumbCache.put(u, bm);
+                Bitmap fb = bm;
+                ui.post(() -> { if (u.equals(iv.getTag())) iv.setImageBitmap(fb); });
+            }
+        });
+    }
+
+    // ---------- list ----------
+    private class TrackAdapter extends BaseAdapter {
+        public int getCount() { return shown.size(); }
+        public Object getItem(int i) { return shown.get(i); }
+        public long getItemId(int i) { return i; }
+        public View getView(int pos, View convert, ViewGroup parent) {
+            PlayerEngine.Track t = shown.get(pos);
+            LinearLayout row = new LinearLayout(MainActivity.this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(8), dp(10), dp(8));
+            PlayerEngine.Track cur = PlayerEngine.get().current();
+            boolean playingThis = cur != null && cur.key().equals(t.key());
+            if (playingThis) row.setBackground(rounded(0xFF2A1B45, 14));
+
+            ImageView thumb = new ImageView(MainActivity.this);
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            row.addView(thumb, lp(dp(58), dp(58)));
+            loadThumb(t, thumb, false);
+
+            LinearLayout texts = new LinearLayout(MainActivity.this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(dp(14), 0, dp(6), 0);
+            TextView title = tv((playingThis ? "♪ " : "") + t.title, 15, playingThis ? accent() : Color.WHITE, playingThis);
+            title.setSingleLine(true);
+            String sub = t.artist + (t.durationSec > 0 ? "  •  " + fmt(t.durationSec) : "")
+                    + (t.local ? "  •  📁" : "  •  " + t.category)
+                    + (savedOffline.contains(t.key()) ? "  •  ⬇ saved" : "");
+            TextView artist = tv(sub, 12, 0xFFA995C9, false);
+            artist.setSingleLine(true);
+            texts.addView(title); texts.addView(artist);
+            row.addView(texts, lp(0, -2));
+            ((LinearLayout.LayoutParams) texts.getLayoutParams()).weight = 1;
+
+            TextView fav = tv(favorites.contains(t.key()) ? "❤️" : "🤍", 17, Color.WHITE, false);
+            fav.setPadding(dp(8), dp(10), dp(4), dp(10));
+            fav.setOnClickListener(v -> toggleFav(t));
+            row.addView(fav);
+            if (!t.local) {
+                TextView dl = tv(savedOffline.contains(t.key()) ? "✓" : "⬇", 18, 0xFFCFC4E3, true);
+                dl.setPadding(dp(6), dp(10), dp(8), dp(10));
+                dl.setOnClickListener(v -> saveOffline(t));
+                row.addView(dl);
+            }
+            row.setLayoutParams(new AbsListView.LayoutParams(-1, dp(76)));
+            return row;
+        }
+    }
+
+    private void toggleFav(PlayerEngine.Track t) {
+        if (favorites.contains(t.key())) favorites.remove(t.key()); else favorites.add(t.key());
+        prefs.edit().putStringSet("favs", favorites).apply();
+        adapter.notifyDataSetChanged(); syncPlayerUi();
+    }
+
+    /** Lawful offline save: caches artwork + metadata so the library browses offline.
+     *  Catalog audio streams in-app via the official YouTube embed (YouTube rules
+     *  don't allow downloading the audio), local files already play fully offline. */
+    private void saveOffline(PlayerEngine.Track t) {
+        savedOffline.add(t.key());
+        prefs.edit().putStringSet("saved", savedOffline).apply();
+        io.execute(() -> {
+            try {
+                if (t.thumb != null && t.thumb.startsWith("http")) {
+                    File f = thumbFile(t.thumb);
+                    if (!f.exists()) {
+                        HttpURLConnection c = (HttpURLConnection) new URL(t.thumb).openConnection();
+                        byte[] data = readAll(c.getInputStream());
+                        try (FileOutputStream o = new FileOutputStream(f)) { o.write(data); }
+                    }
+                }
+            } catch (Exception ignored) {}
+            ui.post(() -> { toast("Saved ✓ artwork offline — song streams in-app"); adapter.notifyDataSetChanged(); });
+        });
+    }
+
+    // ---------- full player (Lark-style) ----------
+    private void buildPlayerOverlay() {
+        playerOverlay = new FrameLayout(this);
+        playerOverlay.setBackgroundColor(0xFF0D0A14);
+        playerOverlay.setVisibility(View.GONE);
+        bigArt = new ImageView(this);
+        bigArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bigArt.setAlpha(0.35f);
+        playerOverlay.addView(bigArt, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(16), dp(20), dp(20));
+        playerOverlay.addView(col, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView down = tv("⌄", 30, Color.WHITE, true);
+        down.setPadding(dp(6), 0, dp(16), 0);
+        down.setOnClickListener(v -> { playerOverlay.setVisibility(View.GONE); syncMini(); });
+        top.addView(down);
+        TextView now = tv("NOW PLAYING", 13, 0xFFCFC4E3, true);
+        top.addView(now, lp(0, -2));
+        ((LinearLayout.LayoutParams) now.getLayoutParams()).weight = 1;
+        pFav = tv("🤍", 22, Color.WHITE, false);
+        pFav.setOnClickListener(v -> { PlayerEngine.Track t = PlayerEngine.get().current(); if (t != null) toggleFav(t); });
+        top.addView(pFav);
+        col.addView(top);
+
+        // Video / artwork card (official YouTube embed plays inside the app)
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(rounded(0xFF000000, 18));
+        int cardH = Math.round(getResources().getDisplayMetrics().widthPixels * 9f / 16f);
+        LinearLayout.LayoutParams cardLp = lp(-1, cardH);
+        cardLp.topMargin = dp(14);
+        web = new WebView(this);
+        WebSettings ws = web.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setMediaPlaybackRequiresUserGesture(false);
+        ws.setDomStorageEnabled(true);
+        web.setWebChromeClient(new WebChromeClient());
+        web.setBackgroundColor(Color.BLACK);
+        card.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        col.addView(card, cardLp);
+
+        pTitle = tv("", 21, Color.WHITE, true);
+        pTitle.setSingleLine(true);
+        LinearLayout.LayoutParams tlp = lp(-1, -2); tlp.topMargin = dp(20);
+        col.addView(pTitle, tlp);
+        pArtist = tv("", 15, 0xFFB9A8D6, false);
+        pArtist.setSingleLine(true);
+        col.addView(pArtist);
+
+        seek = new SeekBar(this);
+        seek.setMax(1000);
+        LinearLayout.LayoutParams sklp = lp(-1, -2); sklp.topMargin = dp(18);
+        col.addView(seek, sklp);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (fromUser) {
+                    double dur = currentDurationSec();
+                    pCur.setText(fmt(Math.round(dur * p / 1000.0)));
+                }
+            }
+            public void onStartTrackingTouch(SeekBar s) { seeking = true; }
+            public void onStopTrackingTouch(SeekBar s) {
+                seeking = false;
+                double dur = currentDurationSec();
+                seekToSec(dur * s.getProgress() / 1000.0);
+            }
+        });
+        LinearLayout times = new LinearLayout(this);
+        pCur = tv("0:00", 13, 0xFFCFC4E3, false);
+        times.addView(pCur, lp(0, -2));
+        ((LinearLayout.LayoutParams) pCur.getLayoutParams()).weight = 1;
+        pTotal = tv("0:00", 13, 0xFFCFC4E3, false);
+        times.addView(pTotal);
+        col.addView(times);
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams clp = lp(-1, -2); clp.topMargin = dp(14);
+        pShuffle = controlBtn("🔀", 20);
+        pShuffle.setOnClickListener(v -> {
+            PlayerEngine e = PlayerEngine.get(); e.shuffle = !e.shuffle;
+            toast(e.shuffle ? "Shuffle on" : "Shuffle off"); syncPlayerUi();
+        });
+        controls.addView(pShuffle);
+        TextView prev = controlBtn("⏮", 30);
+        prev.setOnClickListener(v -> prevTrack());
+        controls.addView(prev);
+        pPlay = tv("▶", 34, Color.WHITE, true);
+        pPlay.setGravity(Gravity.CENTER);
+        pPlay.setBackground(rounded(accent(), 40));
+        pPlay.setLayoutParams(lp(dp(78), dp(78)));
+        pPlay.setOnClickListener(v -> togglePlay());
+        controls.addView(pPlay);
+        TextView next = controlBtn("⏭", 30);
+        next.setOnClickListener(v -> nextTrack(false));
+        controls.addView(next);
+        pRepeat = controlBtn("🔁", 20);
+        pRepeat.setOnClickListener(v -> {
+            PlayerEngine e = PlayerEngine.get(); e.repeat = (e.repeat + 1) % 3;
+            toast(e.repeat == 0 ? "Repeat off" : e.repeat == 1 ? "Repeat all" : "Repeat one");
+            syncPlayerUi();
+        });
+        controls.addView(pRepeat);
+        col.addView(controls, clp);
+
+        LinearLayout extra = new LinearLayout(this);
+        extra.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams elp = lp(-1, -2); elp.topMargin = dp(16);
+        pSpeed = controlBtn("1.0x", 15);
+        pSpeed.setOnClickListener(v -> cycleSpeed());
+        extra.addView(pSpeed);
+        TextView queueBtn = controlBtn("📜 Queue", 15);
+        queueBtn.setOnClickListener(v -> showQueue());
+        extra.addView(queueBtn);
+        TextView shareBtn = controlBtn("↗ Share", 15);
+        shareBtn.setOnClickListener(v -> shareCurrent());
+        extra.addView(shareBtn);
+        TextView sleepBtn = controlBtn("🌙 Sleep", 15);
+        sleepBtn.setOnClickListener(v -> sleepTimer());
+        extra.addView(sleepBtn);
+        col.addView(extra, elp);
+    }
+
+    private TextView controlBtn(String s, int sp) {
+        TextView t = tv(s, sp, Color.WHITE, false);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(16), dp(12), dp(16), dp(12));
+        return t;
+    }
+
+    private void openPlayer() {
+        if (PlayerEngine.get().current() == null) return;
+        playerOverlay.setVisibility(View.VISIBLE);
+        miniPlayer.setVisibility(View.GONE);
+        syncPlayerUi();
+    }
+
+    // ---------- playback ----------
+    private void playFromShown(int pos) {
+        PlayerEngine e = PlayerEngine.get();
+        e.queue.clear(); e.queue.addAll(shown); e.index = pos;
+        startCurrent();
+        openPlayer();
+    }
+
+    private void startCurrent() {
+        PlayerEngine e = PlayerEngine.get();
+        PlayerEngine.Track t = e.current();
+        if (t == null) return;
+        recentKeys.remove(t.key());
+        recentKeys.add(0, t.key());
+        while (recentKeys.size() > 50) recentKeys.remove(recentKeys.size() - 1);
+        prefs.edit().putString("recent", String.join("\n", recentKeys)).apply();
+        ytPos = 0; ytDur = t.durationSec;
+        if (t.local) {
+            ytPlaying = false; e.catalogPlaying = false;
+            js("if(window.player&&player.pauseVideo)player.pauseVideo();");
+            e.playCurrent(this);
+        } else {
+            e.pause(this);
+            loadYouTube(t.videoId);
+            ytPlaying = true; e.catalogPlaying = true;
+            PlaybackService.refresh(this);
+        }
+        adapter.notifyDataSetChanged();
+        syncPlayerUi();
+    }
+
+    private void loadYouTube(String videoId) {
+        if (videoId == null || videoId.isEmpty()) { toast("No stream for this track yet"); return; }
+        ytReady = false;
+        String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + "<style>html,body{margin:0;background:#000;height:100%}#p{width:100%;height:100%}</style></head><body>"
+            + "<div id='p'></div><script src='https://www.youtube.com/iframe_api'></script><script>"
+            + "var player;function onYouTubeIframeAPIReady(){player=new YT.Player('p',{videoId:'" + videoId + "',"
+            + "playerVars:{autoplay:1,controls:0,playsinline:1,rel:0,modestbranding:1},"
+            + "events:{onReady:function(e){e.target.playVideo();},"
+            + "onStateChange:function(e){window._state=e.data;}}});}"
+            + "</script></body></html>";
+        web.loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "utf-8", null);
+    }
+
+    private void js(String code) { try { web.evaluateJavascript(code, null); } catch (Exception ignored) {} }
+
+    @Override public void toggle() { togglePlay(); }
+    @Override public void next() { nextTrack(false); }
+    @Override public void prev() { prevTrack(); }
+    @Override public boolean playing() { return ytPlaying; }
+
+    private void togglePlay() {
+        PlayerEngine e = PlayerEngine.get();
+        PlayerEngine.Track t = e.current();
+        if (t == null) return;
+        if (t.local) { e.toggle(this); }
+        else {
+            if (ytPlaying) { js("if(window.player)player.pauseVideo();"); ytPlaying = false; }
+            else { js("if(window.player)player.playVideo();"); ytPlaying = true; }
+            e.catalogPlaying = ytPlaying;
+            PlaybackService.refresh(this);
+        }
+        syncPlayerUi();
+    }
+
+    private void nextTrack(boolean auto) {
+        PlayerEngine e = PlayerEngine.get();
+        if (e.queue.isEmpty()) return;
+        if (e.shuffle && e.queue.size() > 1) {
+            int n; do { n = (int) (Math.random() * e.queue.size()); } while (n == e.index);
+            e.index = n;
+        } else {
+            e.index++;
+            if (e.index >= e.queue.size()) {
+                if (auto && e.repeat != 1) { e.index = e.queue.size() - 1; ytPlaying = false; e.catalogPlaying = false; syncPlayerUi(); return; }
+                e.index = 0;
+            }
+        }
+        startCurrent();
+    }
+
+    private void prevTrack() {
+        PlayerEngine e = PlayerEngine.get();
+        if (e.queue.isEmpty()) return;
+        if (currentPosSec() > 4) { seekToSec(0); return; }
+        e.index = e.index <= 0 ? e.queue.size() - 1 : e.index - 1;
+        startCurrent();
+    }
+
+    private double currentPosSec() {
+        PlayerEngine.Track t = PlayerEngine.get().current();
+        if (t == null) return 0;
+        return t.local ? PlayerEngine.get().position() / 1000.0 : ytPos;
+    }
+    private double currentDurationSec() {
+        PlayerEngine.Track t = PlayerEngine.get().current();
+        if (t == null) return 0;
+        if (t.local) { int d = PlayerEngine.get().duration(); return d > 0 ? d / 1000.0 : t.durationSec; }
+        return ytDur > 0 ? ytDur : t.durationSec;
+    }
+    private void seekToSec(double sec) {
+        PlayerEngine.Track t = PlayerEngine.get().current();
+        if (t == null) return;
+        if (t.local) PlayerEngine.get().seek((int) (sec * 1000));
+        else { ytPos = sec; js("if(window.player)player.seekTo(" + sec + ",true);"); }
+        syncPlayerUi();
+    }
+
+    private void cycleSpeed() {
+        speedIdx = (speedIdx + 1) % speeds.length;
+        float s = speeds[speedIdx];
+        PlayerEngine e = PlayerEngine.get();
+        e.setSpeed(s);
+        js("if(window.player)player.setPlaybackRate(" + s + ");");
+        pSpeed.setText(s + "x");
+        toast("Speed " + s + "x");
+    }
+
+    private void tick() {
+        PlayerEngine e = PlayerEngine.get();
+        PlayerEngine.Track t = e.current();
+        if (t != null && !t.local && web != null) {
+            web.evaluateJavascript(
+                "(function(){if(!window.player||!player.getCurrentTime)return '-1';"
+                + "return player.getCurrentTime()+'|'+player.getDuration()+'|'+window._state;})()",
+                v -> {
+                    if (v == null || v.equals("null")) return;
+                    String s = v.replace("\"", "");
+                    String[] parts = s.split("\\|");
+                    if (parts.length == 3) {
+                        try {
+                            ytPos = Double.parseDouble(parts[0]);
+                            double d = Double.parseDouble(parts[1]);
+                            if (d > 0) ytDur = d;
+                            int state = Integer.parseInt(parts[2].trim());
+                            ytReady = true;
+                            boolean was = ytPlaying;
+                            ytPlaying = state == 1;
+                            e.catalogPlaying = ytPlaying;
+                            if (state == 0) { // ended
+                                if (e.repeat == 2) { seekToSec(0); js("player.playVideo();"); }
+                                else nextTrack(true);
+                            }
+                            if (was != ytPlaying) { PlaybackService.refresh(this); syncPlayerUi(); }
+                        } catch (Exception ignored) {}
+                    }
+                });
+        }
+        if (!seeking && playerOverlay.getVisibility() == View.VISIBLE && t != null) {
+            double dur = currentDurationSec(), pos = currentPosSec();
+            if (dur > 0) seek.setProgress((int) (pos * 1000 / dur));
+            pCur.setText(fmt(Math.round(pos)));
+            pTotal.setText(fmt(Math.round(dur)));
+        }
+    }
+
+    private void syncMini() {
+        PlayerEngine.Track t = PlayerEngine.get().current();
+        if (t == null) { miniPlayer.setVisibility(View.GONE); return; }
+        if (playerOverlay.getVisibility() != View.VISIBLE) miniPlayer.setVisibility(View.VISIBLE);
+        miniTitle.setText(t.title);
+        miniArtist.setText(t.artist);
+        miniPlay.setText(PlayerEngine.get().isPlaying() ? "⏸" : "▶");
+        miniPlay.setBackground(rounded(accent(), 28));
+        loadThumb(t, miniThumb, false);
+    }
+
+    private void syncPlayerUi() {
+        PlayerEngine e = PlayerEngine.get();
+        PlayerEngine.Track t = e.current();
+        syncMini();
+        if (t == null) return;
+        pTitle.setText(t.title);
+        pArtist.setText(t.artist + "  •  " + t.category);
+        pPlay.setText(e.isPlaying() ? "⏸" : "▶");
+        pPlay.setBackground(rounded(accent(), 40));
+        pFav.setText(favorites.contains(t.key()) ? "❤️" : "🤍");
+        pShuffle.setAlpha(e.shuffle ? 1f : 0.45f);
+        pRepeat.setAlpha(e.repeat == 0 ? 0.45f : 1f);
+        pRepeat.setText(e.repeat == 2 ? "🔂" : "🔁");
+        pTotal.setText(fmt(Math.round(currentDurationSec())));
+        loadThumb(t, bigArt, true);
+        if (adapter != null) adapter.notifyDataSetChanged();
+    }
+
+    // ---------- menu / extras ----------
+    private void showMenu() {
+        String[] items = {
+            "🎨 Theme: " + THEME_NAMES[accentIdx],
+            "🖼 Custom background",
+            "🙈 Hidden folder: under " + hiddenThresholdSec + "s",
+            "▶ Play all / 🔀 Shuffle all",
+            "🔄 Check for updates",
+            "ℹ About / version " + versionName()
+        };
+        new AlertDialog.Builder(this).setTitle("Mady Music Player")
+            .setItems(items, (d, w) -> {
+                switch (w) {
+                    case 0: cycleTheme(); break;
+                    case 1:
+                        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        i.setType("image/*"); i.addCategory(Intent.CATEGORY_OPENABLE);
+                        startActivityForResult(i, 42);
+                        break;
+                    case 2:
+                        hiddenThresholdSec = hiddenThresholdSec == 10 ? 30 : hiddenThresholdSec == 30 ? 60 : 10;
+                        prefs.edit().putInt("hiddenSec", hiddenThresholdSec).apply();
+                        toast("Hidden folder: songs under " + hiddenThresholdSec + "s");
+                        refreshList();
+                        break;
+                    case 3:
+                        if (!shown.isEmpty()) {
+                            PlayerEngine.get().shuffle = true;
+                            playFromShown((int) (Math.random() * shown.size()));
+                        }
+                        break;
+                    case 4: checkUpdates(true); break;
+                    case 5:
+                        new AlertDialog.Builder(this).setTitle("About")
+                            .setMessage("Version " + versionName() + "\n\nMurder Drones (105) + fan songs (26) + Miku (157) + Teto (77) with thumbnails, playing inside the app via the official YouTube player — big artwork, seek bar, queue, shuffle/repeat, speed, sleep timer. Your local files play fully offline; short tracks hide in the Hidden folder like Lark Player.\n\n⬇ saves artwork offline for browsing; catalog audio streams (YouTube doesn't allow audio downloads). Catalog + app updates arrive from GitHub inside the app.")
+                            .setPositiveButton("OK", null).show();
+                        break;
+                }
+            }).show();
+    }
+
+    @Override protected void onActivityResult(int rc, int res, Intent data) {
+        super.onActivityResult(rc, res, data);
+        if (rc == 42 && res == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+            prefs.edit().putString("bgUri", uri.toString()).apply();
+            loadCustomBg();
+            toast("Background set 🖼");
+        }
+    }
+
+    private void showQueue() {
+        PlayerEngine e = PlayerEngine.get();
+        if (e.queue.isEmpty()) { toast("Queue is empty"); return; }
+        String[] names = new String[e.queue.size()];
+        for (int i = 0; i < names.length; i++)
+            names[i] = (i == e.index ? "♪ " : "") + e.queue.get(i).title + " — " + e.queue.get(i).artist;
+        new AlertDialog.Builder(this).setTitle("Queue (" + names.length + ")")
+            .setItems(names, (d, w) -> { e.index = w; startCurrent(); }).show();
+    }
+
+    private void shareCurrent() {
+        PlayerEngine.Track t = PlayerEngine.get().current();
+        if (t == null) return;
+        String text = t.title + " — " + t.artist
+            + (t.videoId != null && !t.videoId.isEmpty() ? "\nhttps://youtu.be/" + t.videoId : "");
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain"); i.putExtra(Intent.EXTRA_TEXT, text);
+        startActivity(Intent.createChooser(i, "Share song"));
+    }
+
+    private void sleepTimer() {
+        String[] opts = {"Off", "5 minutes", "15 minutes", "30 minutes", "60 minutes"};
+        int[] mins = {0, 5, 15, 30, 60};
+        new AlertDialog.Builder(this).setTitle("🌙 Sleep timer")
+            .setItems(opts, (d, w) -> {
+                ui.removeCallbacks(sleepRunnable);
+                if (mins[w] > 0) {
+                    ui.postDelayed(sleepRunnable, mins[w] * 60_000L);
+                    toast("Sleep in " + mins[w] + " min 🌙");
+                } else toast("Sleep timer off");
+            }).show();
+    }
+    private final Runnable sleepRunnable = () -> {
+        PlayerEngine e = PlayerEngine.get();
+        PlayerEngine.Track t = e.current();
+        if (t != null && t.local) e.pause(this);
+        else { js("if(window.player)player.pauseVideo();"); ytPlaying = false; e.catalogPlaying = false; }
+        syncPlayerUi();
+    };
+
+    // ---------- OTA updates ----------
     private String versionName() {
         try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (Exception e) { return "1.0.0"; }
+        catch (Exception e) { return "2.0.0"; }
     }
     private String fetch(String url) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(10000); c.setReadTimeout(15000);
-        c.setRequestProperty("User-Agent", "MadyMusicPlayer");
+        c.setConnectTimeout(10000); c.setReadTimeout(10000);
         c.setRequestProperty("Accept", "application/vnd.github+json");
-        return readAll(c.getInputStream());
-    }
-    private void updateCatalog() {
-        toast("Updating catalog…");
-        new Thread(() -> {
-            try {
-                String json = fetch("https://raw.githubusercontent.com/" + REPO + "/main/catalog.json");
-                new JSONArray(json); // validate
-                FileOutputStream fos = new FileOutputStream(new File(getFilesDir(), "catalog.json"));
-                fos.write(json.getBytes("UTF-8")); fos.close();
-                runOnUiThread(() -> { loadCatalog(); refreshList(); toast("Catalog updated ✓ no APK needed"); });
-            } catch (Exception e) {
-                runOnUiThread(() -> toast("Catalog update failed — check internet"));
-            }
-        }).start();
+        BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(); String line;
+        while ((line = r.readLine()) != null) sb.append(line);
+        return sb.toString();
     }
     private int compareVersions(String a, String b) {
-        String[] x = a.replace("v", "").split("\\."), y = b.replace("v", "").split("\\.");
-        for (int i = 0; i < Math.max(x.length, y.length); i++) {
-            int xi = i < x.length ? Integer.parseInt(x[i].replaceAll("[^0-9]", "0")) : 0;
-            int yi = i < y.length ? Integer.parseInt(y[i].replaceAll("[^0-9]", "0")) : 0;
-            if (xi != yi) return xi - yi;
+        String[] pa = a.replace("v", "").split("\\."), pb = b.replace("v", "").split("\\.");
+        for (int i = 0; i < Math.max(pa.length, pb.length); i++) {
+            int x = i < pa.length ? parseInt(pa[i]) : 0, y = i < pb.length ? parseInt(pb[i]) : 0;
+            if (x != y) return x - y;
         }
         return 0;
     }
-    private void checkForUpdates(boolean loud) {
-        new Thread(() -> {
+    private int parseInt(String s) { try { return Integer.parseInt(s.replaceAll("[^0-9]", "")); } catch (Exception e) { return 0; } }
+
+    private void checkUpdates(boolean loud) {
+        io.execute(() -> {
+            try {
+                String json = fetch("https://raw.githubusercontent.com/" + REPO + "/main/catalog.json");
+                JSONArray arr = new JSONArray(json);
+                if (arr.length() >= catalog.size() && arr.length() > 0
+                        && !arr.getJSONObject(0).optString("videoId").isEmpty()) {
+                    try (FileOutputStream o = new FileOutputStream(new File(getFilesDir(), "catalog.json"))) {
+                        o.write(json.getBytes(StandardCharsets.UTF_8));
+                    }
+                    ui.post(() -> { loadCatalog(); refreshList(); });
+                }
+            } catch (Exception ignored) {}
             try {
                 JSONObject rel = new JSONObject(fetch("https://api.github.com/repos/" + REPO + "/releases/latest"));
-                String tag = rel.optString("tag_name", "");
-                String apkUrl = null;
+                String tag = rel.optString("tag_name");
                 JSONArray assets = rel.optJSONArray("assets");
+                String url = null;
                 if (assets != null) for (int i = 0; i < assets.length(); i++) {
                     JSONObject a = assets.getJSONObject(i);
-                    if (a.optString("name").endsWith(".apk")) apkUrl = a.optString("browser_download_url");
+                    if (a.optString("name").endsWith(".apk")) url = a.optString("browser_download_url");
                 }
-                final String url = apkUrl;
-                runOnUiThread(() -> {
-                    if (!tag.isEmpty() && url != null && compareVersions(tag, versionName()) > 0) {
-                        new AlertDialog.Builder(this).setTitle("Update available " + tag)
-                            .setMessage("A new version is ready. It downloads and installs from inside the app — no manual APK hunting.")
-                            .setPositiveButton("Update now", (d, w) -> downloadUpdate(url))
+                final String apkUrl = url;
+                ui.post(() -> {
+                    if (!tag.isEmpty() && apkUrl != null && compareVersions(tag, versionName()) > 0) {
+                        new AlertDialog.Builder(this).setTitle("Update " + tag)
+                            .setMessage("A new version is ready. It downloads and installs from inside the app.")
+                            .setPositiveButton("Update", (d, w) -> downloadApk(apkUrl))
                             .setNegativeButton("Later", null).show();
                     } else if (loud) toast("You're on the latest version ✓");
                 });
             } catch (Exception e) {
-                if (loud) runOnUiThread(() -> toast("Update check failed — check internet"));
+                if (loud) ui.post(() -> toast("No update found yet"));
             }
-        }).start();
+        });
     }
-    private void downloadUpdate(String url) {
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            toast("Allow installs from this app, then tap update again");
-            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:" + getPackageName())));
-            return;
-        }
-        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-        req.setTitle("Mady Music Player update");
-        req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-        req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "MadyMusicPlayer-update.apk");
-        updateDownloadId = dm.enqueue(req);
-        toast("Downloading update inside the app…");
-        BroadcastReceiver receiver = new BroadcastReceiver() {
-            @Override public void onReceive(Context ctx, Intent intent) {
-                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
-                if (id != updateDownloadId) return;
-                unregisterReceiver(this);
-                Uri apk = dm.getUriForDownloadedFile(id);
-                if (apk == null) { toast("Download failed"); return; }
-                Intent install = new Intent(Intent.ACTION_VIEW);
-                install.setDataAndType(apk, "application/vnd.android.package-archive");
-                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(install);
-            }
-        };
-        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, RECEIVER_EXPORTED);
-        else registerReceiver(receiver, filter);
+
+    private void downloadApk(String url) {
+        try {
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+            req.setTitle("Mady Music Player update");
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, "MadyMusicPlayer.apk");
+            dm.enqueue(req);
+            toast("Downloading update… tap the notification to install");
+        } catch (Exception e) { toast("Download failed"); }
     }
 }
