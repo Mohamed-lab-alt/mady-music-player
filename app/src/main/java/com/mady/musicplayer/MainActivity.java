@@ -39,7 +39,6 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -97,7 +96,6 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
     private WebView web;
     private ImageView bigArt;
     private TextView pTitle, pArtist, pCur, pTotal, pPlay, pShuffle, pRepeat, pSpeed, pFav;
-    private SeekBar seek;
     private boolean seeking = false, ytReady = false, ytPlaying = false;
     private double ytPos = 0, ytDur = 0;
     private final Runnable ticker = new Runnable() {
@@ -515,41 +513,62 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         });
     }
 
-    // ---------- full player (Lark-style) ----------
+    // ---------- full player (reference-style: big rounded artwork) ----------
+    private WaveformView wave;
+    private TextView pLyric, pMenu;
+    private FrameLayout artCard;
+    private int artColor = 0xFF1A1025;
+    private final List<double[]> lyricTimes = new ArrayList<>();
+    private final List<String> lyricLines = new ArrayList<>();
+    private String lyricKey = "";
+
     private void buildPlayerOverlay() {
         playerOverlay = new FrameLayout(this);
-        playerOverlay.setBackgroundColor(0xFF0D0A14);
+        playerOverlay.setBackgroundColor(0xFF14101F);
         playerOverlay.setVisibility(View.GONE);
         bigArt = new ImageView(this);
         bigArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        bigArt.setAlpha(0.35f);
+        bigArt.setAlpha(0.30f);
         playerOverlay.addView(bigArt, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(20), dp(16), dp(20), dp(20));
+        col.setPadding(dp(22), dp(14), dp(22), dp(16));
         playerOverlay.addView(col, new FrameLayout.LayoutParams(-1, -1));
 
+        // top: down | NOW PLAYING | heart menu
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView down = tv("⌄", 30, Color.WHITE, true);
-        down.setPadding(dp(6), 0, dp(16), 0);
+        TextView down = tv("⌄", 32, Color.WHITE, true);
+        down.setPadding(dp(4), 0, dp(14), 0);
         down.setOnClickListener(v -> { playerOverlay.setVisibility(View.GONE); syncMini(); });
         top.addView(down);
-        TextView now = tv("NOW PLAYING", 13, 0xFFCFC4E3, true);
+        TextView now = tv("NOW PLAYING", 12, 0xFFCFC4E3, true);
+        now.setGravity(Gravity.CENTER);
         top.addView(now, lp(0, -2));
         ((LinearLayout.LayoutParams) now.getLayoutParams()).weight = 1;
-        pFav = tv("🤍", 22, Color.WHITE, false);
+        pFav = tv("🤍", 21, Color.WHITE, false);
+        pFav.setPadding(dp(8), dp(4), dp(8), dp(4));
         pFav.setOnClickListener(v -> { PlayerEngine.Track t = PlayerEngine.get().current(); if (t != null) toggleFav(t); });
         top.addView(pFav);
+        pMenu = tv("⋮", 26, Color.WHITE, true);
+        pMenu.setPadding(dp(8), dp(4), dp(4), dp(4));
+        pMenu.setOnClickListener(v -> showMenu());
+        top.addView(pMenu);
         col.addView(top);
 
-        // Video / artwork card (official YouTube embed plays inside the app)
-        FrameLayout card = new FrameLayout(this);
-        card.setBackground(rounded(0xFF000000, 18));
-        int cardH = Math.round(getResources().getDisplayMetrics().widthPixels * 9f / 16f);
-        LinearLayout.LayoutParams cardLp = lp(-1, cardH);
-        cardLp.topMargin = dp(14);
+        // big rounded artwork card; YouTube embed fills it (center-cropped) for catalog,
+        // static artwork for local files
+        artCard = new FrameLayout(this);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int artSize = Math.min(screenW - dp(44), dp(380));
+        LinearLayout.LayoutParams artLp = lp(artSize, artSize);
+        artLp.topMargin = dp(16);
+        artLp.gravity = Gravity.CENTER_HORIZONTAL;
+        ImageView artImg = new ImageView(this);
+        artImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        artImg.setTag("artImg");
+        artCard.addView(artImg, new FrameLayout.LayoutParams(-1, -1));
         web = new WebView(this);
         WebSettings ws = web.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -557,62 +576,76 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         ws.setDomStorageEnabled(true);
         web.setWebChromeClient(new WebChromeClient());
         web.setBackgroundColor(Color.BLACK);
-        card.addView(web, new FrameLayout.LayoutParams(-1, -1));
-        col.addView(card, cardLp);
-
-        pTitle = tv("", 21, Color.WHITE, true);
-        pTitle.setSingleLine(true);
-        LinearLayout.LayoutParams tlp = lp(-1, -2); tlp.topMargin = dp(20);
-        col.addView(pTitle, tlp);
-        pArtist = tv("", 15, 0xFFB9A8D6, false);
-        pArtist.setSingleLine(true);
-        col.addView(pArtist);
-
-        seek = new SeekBar(this);
-        seek.setMax(1000);
-        LinearLayout.LayoutParams sklp = lp(-1, -2); sklp.topMargin = dp(18);
-        col.addView(seek, sklp);
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                if (fromUser) {
-                    double dur = currentDurationSec();
-                    pCur.setText(fmt(Math.round(dur * p / 1000.0)));
-                }
-            }
-            public void onStartTrackingTouch(SeekBar s) { seeking = true; }
-            public void onStopTrackingTouch(SeekBar s) {
-                seeking = false;
-                double dur = currentDurationSec();
-                seekToSec(dur * s.getProgress() / 1000.0);
+        artCard.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        // rounded corners clip
+        GradientDrawable clip = new GradientDrawable();
+        clip.setCornerRadius(dp(28)); clip.setColor(Color.BLACK);
+        artCard.setBackground(clip);
+        artCard.setClipToOutline(true);
+        artCard.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View v, android.graphics.Outline o) {
+                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(28));
             }
         });
+        artCard.setElevation(dp(12));
+        col.addView(artCard, artLp);
+
+        // title / artist + heart
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams trLp = lp(-1, -2); trLp.topMargin = dp(22);
+        LinearLayout tt = new LinearLayout(this);
+        tt.setOrientation(LinearLayout.VERTICAL);
+        pTitle = tv("", 22, Color.WHITE, true); pTitle.setSingleLine(true);
+        pArtist = tv("", 15, 0xFFC9B8E8, false); pArtist.setSingleLine(true);
+        tt.addView(pTitle); tt.addView(pArtist);
+        titleRow.addView(tt, lp(0, -2));
+        ((LinearLayout.LayoutParams) tt.getLayoutParams()).weight = 1;
+        TextView heart2 = tv("♥", 24, accent(), false);
+        heart2.setPadding(dp(10), dp(6), dp(2), dp(6));
+        heart2.setOnClickListener(v -> { PlayerEngine.Track t = PlayerEngine.get().current(); if (t != null) toggleFav(t); });
+        titleRow.addView(heart2);
+        col.addView(titleRow, trLp);
+
+        // waveform seek
+        wave = new WaveformView(this);
+        LinearLayout.LayoutParams wLp = lp(-1, dp(54));
+        wLp.topMargin = dp(16);
+        col.addView(wave, wLp);
+        wave.setOnSeek(frac -> {
+            double dur = currentDurationSec();
+            pCur.setText(fmt(Math.round(dur * frac)));
+            seekToSec(dur * frac);
+        });
+
         LinearLayout times = new LinearLayout(this);
-        pCur = tv("0:00", 13, 0xFFCFC4E3, false);
+        pCur = tv("0:00", 13, Color.WHITE, true);
         times.addView(pCur, lp(0, -2));
         ((LinearLayout.LayoutParams) pCur.getLayoutParams()).weight = 1;
-        pTotal = tv("0:00", 13, 0xFFCFC4E3, false);
+        pTotal = tv("0:00", 13, 0xFFC9B8E8, false);
         times.addView(pTotal);
         col.addView(times);
 
+        // big controls
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams clp = lp(-1, -2); clp.topMargin = dp(14);
+        LinearLayout.LayoutParams clp = lp(-1, -2); clp.topMargin = dp(10);
         pShuffle = controlBtn("🔀", 20);
         pShuffle.setOnClickListener(v -> {
             PlayerEngine e = PlayerEngine.get(); e.shuffle = !e.shuffle;
             toast(e.shuffle ? "Shuffle on" : "Shuffle off"); syncPlayerUi();
         });
         controls.addView(pShuffle);
-        TextView prev = controlBtn("⏮", 30);
+        TextView prev = controlBtn("⏮", 36);
         prev.setOnClickListener(v -> prevTrack());
         controls.addView(prev);
-        pPlay = tv("▶", 34, Color.WHITE, true);
+        pPlay = tv("▶", 38, Color.WHITE, true);
         pPlay.setGravity(Gravity.CENTER);
-        pPlay.setBackground(rounded(accent(), 40));
-        pPlay.setLayoutParams(lp(dp(78), dp(78)));
+        pPlay.setBackground(rounded(accent(), 44));
+        pPlay.setLayoutParams(lp(dp(86), dp(86)));
         pPlay.setOnClickListener(v -> togglePlay());
         controls.addView(pPlay);
-        TextView next = controlBtn("⏭", 30);
+        TextView next = controlBtn("⏭", 36);
         next.setOnClickListener(v -> nextTrack(false));
         controls.addView(next);
         pRepeat = controlBtn("🔁", 20);
@@ -624,22 +657,162 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         controls.addView(pRepeat);
         col.addView(controls, clp);
 
+        // lyrics line
+        pLyric = tv("♪", 16, Color.WHITE, true);
+        pLyric.setGravity(Gravity.CENTER);
+        pLyric.setSingleLine(true);
+        LinearLayout.LayoutParams lyLp = lp(-1, -2); lyLp.topMargin = dp(18);
+        col.addView(pLyric, lyLp);
+
+        // bottom: EQ | speed | queue | share | sleep
         LinearLayout extra = new LinearLayout(this);
         extra.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams elp = lp(-1, -2); elp.topMargin = dp(16);
+        LinearLayout.LayoutParams elp = lp(-1, -2); elp.topMargin = dp(8);
+        TextView eqBtn = controlBtn("🎚 EQ", 15);
+        eqBtn.setOnClickListener(v -> showEq());
+        extra.addView(eqBtn);
         pSpeed = controlBtn("1.0x", 15);
         pSpeed.setOnClickListener(v -> cycleSpeed());
         extra.addView(pSpeed);
         TextView queueBtn = controlBtn("📜 Queue", 15);
         queueBtn.setOnClickListener(v -> showQueue());
         extra.addView(queueBtn);
-        TextView shareBtn = controlBtn("↗ Share", 15);
+        TextView shareBtn = controlBtn("↗", 17);
         shareBtn.setOnClickListener(v -> shareCurrent());
         extra.addView(shareBtn);
-        TextView sleepBtn = controlBtn("🌙 Sleep", 15);
+        TextView sleepBtn = controlBtn("🌙", 17);
         sleepBtn.setOnClickListener(v -> sleepTimer());
         extra.addView(sleepBtn);
         col.addView(extra, elp);
+    }
+
+    /** Waveform seek bar like the reference: rounded bars, played part in accent. */
+    private class WaveformView extends View {
+        interface OnSeek { void seek(double frac); }
+        private OnSeek cb;
+        private double frac = 0;
+        private final float[] bars = new float[56];
+        WaveformView(Context c) {
+            super(c);
+            java.util.Random r = new java.util.Random(42);
+            for (int i = 0; i < bars.length; i++)
+                bars[i] = 0.25f + 0.75f * (float) Math.abs(Math.sin(i * 0.55) * 0.6 + r.nextFloat() * 0.4);
+        }
+        void setOnSeek(OnSeek cb) { this.cb = cb; }
+        void setFrac(double f) { frac = Math.max(0, Math.min(1, f)); invalidate(); }
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth(), h = getHeight();
+            float bw = w / bars.length;
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            p.setStrokeWidth(Math.max(3f, bw * 0.45f));
+            for (int i = 0; i < bars.length; i++) {
+                float x = bw * i + bw / 2;
+                float bh = bars[i] * h * 0.92f;
+                p.setColor(i / (float) bars.length <= frac ? accent() : 0x66FFFFFF);
+                canvas.drawLine(x, (h - bh) / 2, x, (h + bh) / 2, p);
+            }
+        }
+        @Override public boolean onTouchEvent(android.view.MotionEvent e) {
+            if (e.getAction() == android.view.MotionEvent.ACTION_DOWN
+                    || e.getAction() == android.view.MotionEvent.ACTION_MOVE) {
+                double f = Math.max(0, Math.min(1, e.getX() / getWidth()));
+                setFrac(f);
+                if (e.getAction() == android.view.MotionEvent.ACTION_DOWN && cb != null) cb.seek(f);
+                return true;
+            }
+            if (e.getAction() == android.view.MotionEvent.ACTION_UP && cb != null)
+                cb.seek(Math.max(0, Math.min(1, e.getX() / getWidth())));
+            return true;
+        }
+    }
+
+    private void applyArtworkColor(Bitmap bm) {
+        if (bm == null) return;
+        io.execute(() -> {
+            try {
+                Bitmap small = Bitmap.createScaledBitmap(bm, 24, 24, true);
+                long r = 0, g = 0, b = 0; int n = 0;
+                for (int x = 0; x < 24; x++) for (int y = 0; y < 24; y++) {
+                    int px = small.getPixel(x, y);
+                    r += Color.red(px); g += Color.green(px); b += Color.blue(px); n++;
+                }
+                int avg = Color.rgb((int) (r / n), (int) (g / n), (int) (b / n));
+                // darken for background gradient
+                int dark = Color.rgb(Color.red(avg) / 3, Color.green(avg) / 3, Color.blue(avg) / 3);
+                int mid = Color.rgb(Color.red(avg) / 2, Color.green(avg) / 2, Color.blue(avg) / 2);
+                ui.post(() -> {
+                    artColor = avg;
+                    GradientDrawable gd = new GradientDrawable(
+                            GradientDrawable.Orientation.TOP_BOTTOM, new int[]{mid, dark, 0xFF0D0A14});
+                    playerOverlay.setBackground(gd);
+                });
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void fetchLyrics(PlayerEngine.Track t) {
+        if (t.key().equals(lyricKey)) return;
+        lyricKey = t.key();
+        lyricTimes.clear(); lyricLines.clear();
+        pLyric.setText("♪ " + t.title);
+        io.execute(() -> {
+            try {
+                String title = t.title.replaceAll("—.*", "").trim();
+                String url = "https://lrclib.net/api/search?track_name="
+                        + java.net.URLEncoder.encode(title, "UTF-8");
+                JSONArray arr = new JSONArray(fetch(url));
+                for (int i = 0; i < arr.length(); i++) {
+                    String synced = arr.getJSONObject(i).optString("syncedLyrics");
+                    if (synced.isEmpty()) continue;
+                    List<double[]> times = new ArrayList<>();
+                    List<String> lines = new ArrayList<>();
+                    for (String line : synced.split("\n")) {
+                        java.util.regex.Matcher m = java.util.regex.Pattern
+                                .compile("\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]\\s*(.*)").matcher(line);
+                        if (m.find() && !m.group(3).trim().isEmpty()) {
+                            times.add(new double[]{Integer.parseInt(m.group(1)) * 60 + Double.parseDouble(m.group(2))});
+                            lines.add(m.group(3).trim());
+                        }
+                    }
+                    if (!lines.isEmpty()) {
+                        ui.post(() -> {
+                            if (!t.key().equals(lyricKey)) return;
+                            lyricTimes.clear(); lyricTimes.addAll(times);
+                            lyricLines.clear(); lyricLines.addAll(lines);
+                        });
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void updateLyricLine(double posSec) {
+        if (lyricLines.isEmpty()) return;
+        int idx = -1;
+        for (int i = 0; i < lyricTimes.size(); i++) {
+            if (lyricTimes.get(i)[0] <= posSec) idx = i; else break;
+        }
+        if (idx >= 0) pLyric.setText(lyricLines.get(idx));
+    }
+
+    private android.media.audiofx.Equalizer equalizer;
+    private void showEq() {
+        PlayerEngine.Track t = PlayerEngine.get().current();
+        if (t == null || !t.local) { toast("EQ works on your local files 🎚"); return; }
+        try {
+            if (equalizer == null) {
+                equalizer = new android.media.audiofx.Equalizer(0, PlayerEngine.get().sessionId());
+                equalizer.setEnabled(true);
+            }
+            String[] presets = new String[equalizer.getNumberOfPresets()];
+            for (short i = 0; i < presets.length; i++) presets[i] = equalizer.getPresetName(i);
+            new AlertDialog.Builder(this).setTitle("🎚 Equalizer")
+                .setItems(presets, (d, w) -> { equalizer.usePreset((short) w); toast(presets[w]); })
+                .show();
+        } catch (Exception e) { toast("EQ not available"); }
     }
 
     private TextView controlBtn(String s, int sp) {
@@ -691,7 +864,7 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         if (videoId == null || videoId.isEmpty()) { toast("No stream for this track yet"); return; }
         ytReady = false;
         String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-            + "<style>html,body{margin:0;background:#000;height:100%}#p{width:100%;height:100%}</style></head><body>"
+            + "<style>html,body{margin:0;background:#000;height:100%;overflow:hidden}#p{width:100%;height:100%}</style></head><body>"
             + "<div id='p'></div><script src='https://www.youtube.com/iframe_api'></script><script>"
             + "var player;function onYouTubeIframeAPIReady(){player=new YT.Player('p',{videoId:'" + videoId + "',"
             + "playerVars:{autoplay:1,controls:0,playsinline:1,rel:0,modestbranding:1},"
@@ -805,11 +978,12 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
                     }
                 });
         }
-        if (!seeking && playerOverlay.getVisibility() == View.VISIBLE && t != null) {
+        if (playerOverlay.getVisibility() == View.VISIBLE && t != null) {
             double dur = currentDurationSec(), pos = currentPosSec();
-            if (dur > 0) seek.setProgress((int) (pos * 1000 / dur));
+            if (wave != null && dur > 0) wave.setFrac(pos / dur);
             pCur.setText(fmt(Math.round(pos)));
             pTotal.setText(fmt(Math.round(dur)));
+            updateLyricLine(pos);
         }
     }
 
@@ -839,6 +1013,20 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         pRepeat.setText(e.repeat == 2 ? "🔂" : "🔁");
         pTotal.setText(fmt(Math.round(currentDurationSec())));
         loadThumb(t, bigArt, true);
+        ImageView artImg = artCard.findViewWithTag("artImg");
+        if (artImg != null) loadThumb(t, artImg, true);
+        web.setVisibility(t.local ? View.GONE : View.VISIBLE);
+        Bitmap bm = t.thumb == null ? null : thumbCache.get(t.thumb);
+        if (bm != null) applyArtworkColor(bm);
+        else if (t.thumb != null) io.execute(() -> {
+            try {
+                Bitmap b2 = null;
+                File f = thumbFile(t.thumb);
+                if (f.exists()) b2 = BitmapFactory.decodeFile(f.getPath());
+                if (b2 != null) { Bitmap fb = b2; ui.post(() -> applyArtworkColor(fb)); }
+            } catch (Exception ignored) {}
+        });
+        fetchLyrics(t);
         if (adapter != null) adapter.notifyDataSetChanged();
     }
 
