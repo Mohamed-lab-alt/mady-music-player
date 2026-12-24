@@ -575,8 +575,12 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         ws.setMediaPlaybackRequiresUserGesture(false);
         ws.setDomStorageEnabled(true);
         web.setWebChromeClient(new WebChromeClient());
+        web.addJavascriptInterface(this, "Android");
         web.setBackgroundColor(Color.BLACK);
         artCard.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        // v2.2.0: artwork covers the YouTube card (no YouTube logo/error screen);
+        // the embed keeps playing underneath, controls are the app's own.
+        artImg.bringToFront();
         // rounded corners clip
         GradientDrawable clip = new GradientDrawable();
         clip.setCornerRadius(dp(28)); clip.setColor(Color.BLACK);
@@ -831,6 +835,7 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
 
     // ---------- playback ----------
     private void playFromShown(int pos) {
+        ytErrorSkips = 0;
         PlayerEngine e = PlayerEngine.get();
         e.queue.clear(); e.queue.addAll(shown); e.index = pos;
         startCurrent();
@@ -860,18 +865,40 @@ public class MainActivity extends Activity implements PlayerEngine.CatalogContro
         syncPlayerUi();
     }
 
+    private int ytErrorSkips = 0;
+    private String ytLoadingId = "";
+    /** Called from JS when the embed errors (e.g. 101/150/152 embed-blocked):
+     *  auto-skip to the next track instead of showing YouTube's error card. */
+    @android.webkit.JavascriptInterface
+    public void onYtError(String code) {
+        ui.post(() -> {
+            PlayerEngine.Track t = PlayerEngine.get().current();
+            if (t == null || t.local || !t.videoId.equals(ytLoadingId)) return;
+            if (ytErrorSkips >= 5) { ytPlaying = false; PlayerEngine.get().catalogPlaying = false; toast("Stream blocked — tap next ⏭"); syncPlayerUi(); return; }
+            ytErrorSkips++;
+            toast("Stream blocked, skipping… ⏭");
+            nextTrack(true);
+        });
+    }
     private void loadYouTube(String videoId) {
         if (videoId == null || videoId.isEmpty()) { toast("No stream for this track yet"); return; }
         ytReady = false;
+        ytLoadingId = videoId;
+        // v2.2.0 fix for Error 152-4: the embed must identify a third-party
+        // embedder. Loading with base URL youtube.com made YouTube deny the
+        // embedder identity (152) even for embeddable videos. Use the app's
+        // own origin + playerVars.origin + youtube-nocookie host.
+        String origin = "https://mady.musicplayer";
         String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
             + "<style>html,body{margin:0;background:#000;height:100%;overflow:hidden}#p{width:100%;height:100%}</style></head><body>"
             + "<div id='p'></div><script src='https://www.youtube.com/iframe_api'></script><script>"
-            + "var player;function onYouTubeIframeAPIReady(){player=new YT.Player('p',{videoId:'" + videoId + "',"
-            + "playerVars:{autoplay:1,controls:0,playsinline:1,rel:0,modestbranding:1},"
+            + "var player;function onYouTubeIframeAPIReady(){player=new YT.Player('p',{host:'https://www.youtube-nocookie.com',videoId:'" + videoId + "',"
+            + "playerVars:{autoplay:1,controls:0,playsinline:1,rel:0,modestbranding:1,origin:'" + origin + "',widget_referrer:'" + origin + "/'},"
             + "events:{onReady:function(e){e.target.playVideo();},"
+            + "onError:function(e){if(window.Android)Android.onYtError(''+e.data);},"
             + "onStateChange:function(e){window._state=e.data;}}});}"
             + "</script></body></html>";
-        web.loadDataWithBaseURL("https://www.youtube.com", html, "text/html", "utf-8", null);
+        web.loadDataWithBaseURL(origin, html, "text/html", "utf-8", null);
     }
 
     private void js(String code) { try { web.evaluateJavascript(code, null); } catch (Exception ignored) {} }
